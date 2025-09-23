@@ -1,98 +1,126 @@
-<p align="center">
-  <a href="http://nestjs.com/" target="blank"><img src="https://nestjs.com/img/logo-small.svg" width="120" alt="Nest Logo" /></a>
-</p>
+# Mailing Server
 
-[circleci-image]: https://img.shields.io/circleci/build/github/nestjs/nest/master?token=abc123def456
-[circleci-url]: https://circleci.com/gh/nestjs/nest
+Self-hosted mailing microservice built with NestJS and AWS SES. It exposes a single authenticated HTTP endpoint that downstream applications can call to deliver e-mails using predefined service account configurations.
 
-  <p align="center">A progressive <a href="http://nodejs.org" target="_blank">Node.js</a> framework for building efficient and scalable server-side applications.</p>
-    <p align="center">
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/v/@nestjs/core.svg" alt="NPM Version" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/l/@nestjs/core.svg" alt="Package License" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/dm/@nestjs/common.svg" alt="NPM Downloads" /></a>
-<a href="https://circleci.com/gh/nestjs/nest" target="_blank"><img src="https://img.shields.io/circleci/build/github/nestjs/nest/master" alt="CircleCI" /></a>
-<a href="https://discord.gg/G7Qnnhy" target="_blank"><img src="https://img.shields.io/badge/discord-online-brightgreen.svg" alt="Discord"/></a>
-<a href="https://opencollective.com/nest#backer" target="_blank"><img src="https://opencollective.com/nest/backers/badge.svg" alt="Backers on Open Collective" /></a>
-<a href="https://opencollective.com/nest#sponsor" target="_blank"><img src="https://opencollective.com/nest/sponsors/badge.svg" alt="Sponsors on Open Collective" /></a>
-  <a href="https://paypal.me/kamilmysliwiec" target="_blank"><img src="https://img.shields.io/badge/Donate-PayPal-ff3f59.svg" alt="Donate us"/></a>
-    <a href="https://opencollective.com/nest#sponsor"  target="_blank"><img src="https://img.shields.io/badge/Support%20us-Open%20Collective-41B883.svg" alt="Support us"></a>
-  <a href="https://twitter.com/nestframework" target="_blank"><img src="https://img.shields.io/twitter/follow/nestframework.svg?style=social&label=Follow" alt="Follow us on Twitter"></a>
-</p>
-  <!--[![Backers on Open Collective](https://opencollective.com/nest/backers/badge.svg)](https://opencollective.com/nest#backer)
-  [![Sponsors on Open Collective](https://opencollective.com/nest/sponsors/badge.svg)](https://opencollective.com/nest#sponsor)-->
+## How It Works
 
-## Description
+- Each client application is issued a _service account_ that defines the AWS SES credentials, sender identity, and message templates it can use.
+- Clients authenticate every request with an `x-api-key` header that matches one of the configured service accounts.
+- The request body supplies recipient lists and optional template variables. The service renders the configured subject/body, sends it through AWS SES, and returns the SES message id.
 
-[Nest](https://github.com/nestjs/nest) framework TypeScript starter repository.
+## Prerequisites
 
-## Project setup
+- Node.js 20+
+- AWS SES verified identities for the sender addresses you configure
 
-```bash
-$ yarn install
+## Configuration
+
+The service reads service account definitions from either the `SERVICE_ACCOUNTS` environment variable (JSON string) or from a JSON file referenced by `SERVICE_ACCOUNTS_FILE`.
+
+Each entry must include the SES credentials, sender metadata, and at least one body template:
+
+```json
+[
+  {
+    "id": "billing-service",
+    "displayName": "Billing Service",
+    "apiKey": "super-secret-api-key",
+    "ses": {
+      "region": "us-east-1",
+      "accessKeyId": "AKIA...",
+      "secretAccessKey": "...",
+      "configurationSetName": "optional-configuration-set",
+      "defaultCharset": "UTF-8"
+    },
+    "mail": {
+      "from": "Billing <no-reply@example.com>",
+      "replyTo": ["support@example.com"],
+      "defaultTo": ["billing-audit@example.com"],
+      "template": {
+        "subject": "Invoice {{invoiceNumber}} ready",
+        "html": "<p>Hello {{userName}},</p><p>Your invoice is ready.</p>",
+        "text": "Hello {{userName}}, your invoice is ready."
+      }
+    }
+  }
+]
 ```
 
-## Compile and run the project
+Place the JSON directly in `SERVICE_ACCOUNTS` or store it in a file and set:
 
 ```bash
-# development
-$ yarn run start
-
-# watch mode
-$ yarn run start:dev
-
-# production mode
-$ yarn run start:prod
+export SERVICE_ACCOUNTS_FILE=./config/service-accounts.json
 ```
 
-## Run tests
+> **Security note:** Store the SES secrets in a secure secret manager or encrypted environment file. Rotate API keys frequently.
+
+### Collecting The Required SES Details
+
+1. **Verify the sender identity** – In the [SES console](https://console.aws.amazon.com/ses/), navigate to _Verified identities_ and verify either the domain or the individual e-mail address you plan to use in the `mail.from` field. For sandbox accounts you must also verify each recipient.
+2. **Create (or reuse) a configuration set** – Optional but recommended for delivery metrics. In _Configuration sets_ create a set and reference its name in `ses.configurationSetName` if you intend to use it.
+3. **Provision programmatic credentials** – In IAM create a user or role restricted to `ses:SendEmail`/`ses:SendRawEmail` in the target region. Download the access key ID and secret access key; these values go into the `ses.accessKeyId` and `ses.secretAccessKey` fields.
+4. **Note the AWS region** – Copy the region of your SES identity (e.g. `us-east-1`) and place it in `ses.region`. When running the service locally ensure the account has SES production access for that region if you need to mail unverified recipients.
+5. **Decide on optional defaults** – If you want fallbacks, collect default recipient lists (`mail.defaultTo`, etc.) and reply-to addresses, and craft HTML/Text templates containing `{{ }}` placeholders you plan to substitute via `variables` in the request payload.
+
+### Sandbox vs Production Access
+
+- **Check your status:** In the SES console open *Account dashboard* → *Your account details*. The badge next to *SES sending status* shows either *Sandbox* or *Production*. From the CLI you can also run `aws sesv2 get-account --region <region>` and inspect `Details.MailType`/`ProductionAccessEnabled`.
+- **Request production access:** From the same dashboard click *Edit* and choose *Request production access*, or open the [AWS Support Center](https://console.aws.amazon.com/support/home) → *Create case* → *Service limit increase* → *SES*. Fill out the required use-case information (expected send rate, compliance practices, etc.) and submit. AWS typically responds within 24 hours with approval or follow-up questions.
+- **After approval:** You can send to unverified recipients and higher daily sending quotas apply. Update any automation to respect the new limits reported in the dashboard or via `aws sesv2 get-account`.
+
+## Running the Server
+
+Install dependencies and start the service:
 
 ```bash
-# unit tests
-$ yarn run test
-
-# e2e tests
-$ yarn run test:e2e
-
-# test coverage
-$ yarn run test:cov
+npm install
+npm run start:dev
 ```
 
-## Deployment
+The server listens on `PORT` (defaults to `3000`) and prefixes routes with `/v1`.
 
-When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
+## Sending Mail
 
-If you are looking for a cloud-based platform to deploy your NestJS application, check out [Mau](https://mau.nestjs.com), our official platform for deploying NestJS applications on AWS. Mau makes deployment straightforward and fast, requiring just a few simple steps:
+`POST /v1/emails`
+
+Headers:
+
+- `Content-Type: application/json`
+- `x-api-key: <service-account-api-key>`
+
+Body:
+
+```json
+{
+  "to": ["recipient@example.com"],
+  "cc": ["manager@example.com"],
+  "bcc": ["auditor@example.com"],
+  "replyTo": ["support@example.com"],
+  "variables": {
+    "userName": "Ada",
+    "invoiceNumber": "INV-1001"
+  }
+}
+```
+
+Rules:
+
+- If `to` is omitted, the service falls back to the account's `defaultTo` list.
+- Templates may use `{{variableName}}`, `{{payload.to}}`, and other dotted paths based on the request payload and service account.
+- The response contains the SES `messageId` on success: `{ "messageId": "0000000000" }`.
+
+## Testing
+
+Unit tests cover the conatroller and SES orchestration logic. Run them with:
 
 ```bash
-$ yarn install -g @nestjs/mau
-$ mau deploy
+npm run test
 ```
 
-With Mau, you can deploy your application in just a few clicks, allowing you to focus on building features rather than managing infrastructure.
+Ensure dependencies are installed locally before running the test suite.
 
-## Resources
+## Environment Summary
 
-Check out a few resources that may come in handy when working with NestJS:
-
-- Visit the [NestJS Documentation](https://docs.nestjs.com) to learn more about the framework.
-- For questions and support, please visit our [Discord channel](https://discord.gg/G7Qnnhy).
-- To dive deeper and get more hands-on experience, check out our official video [courses](https://courses.nestjs.com/).
-- Deploy your application to AWS with the help of [NestJS Mau](https://mau.nestjs.com) in just a few clicks.
-- Visualize your application graph and interact with the NestJS application in real-time using [NestJS Devtools](https://devtools.nestjs.com).
-- Need help with your project (part-time to full-time)? Check out our official [enterprise support](https://enterprise.nestjs.com).
-- To stay in the loop and get updates, follow us on [X](https://x.com/nestframework) and [LinkedIn](https://linkedin.com/company/nestjs).
-- Looking for a job, or have a job to offer? Check out our official [Jobs board](https://jobs.nestjs.com).
-
-## Support
-
-Nest is an MIT-licensed open source project. It can grow thanks to the sponsors and support by the amazing backers. If you'd like to join them, please [read more here](https://docs.nestjs.com/support).
-
-## Stay in touch
-
-- Author - [Kamil Myśliwiec](https://twitter.com/kammysliwiec)
-- Website - [https://nestjs.com](https://nestjs.com/)
-- Twitter - [@nestframework](https://twitter.com/nestframework)
-
-## License
-
-Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
+- `PORT` (optional): HTTP port, defaults to `3000`.
+- `SERVICE_ACCOUNTS`: JSON array of service account definitions.
+- `SERVICE_ACCOUNTS_FILE`: Path to a JSON file with the same structure as above (used when `SERVICE_ACCOUNTS` is unset).
