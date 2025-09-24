@@ -102,6 +102,201 @@ describe('MailService', () => {
     expect(command.input.Content?.Simple?.Body?.Text?.Charset).toBe('UTF-8');
   });
 
+  it('sends a raw message when attachments are included', async () => {
+    const service = createService();
+    const payload: SendEmailRequestDto = {
+      messages: [
+        {
+          to: ['recipient@example.com'],
+          content: {
+            subject: 'Report ready',
+            html: '<p>See attachment</p>',
+            text: 'See attachment',
+          },
+          attachments: [
+            {
+              filename: 'report.txt',
+              contentType: 'text/plain',
+              content: Buffer.from('example report', 'utf8').toString('base64'),
+            },
+          ],
+        },
+      ],
+    };
+
+    const sendMock = jest.fn().mockResolvedValue({ MessageId: 'msg-attachments' });
+    jest
+      .spyOn(service as unknown as { getClient: () => { send: typeof sendMock } }, 'getClient')
+      .mockReturnValue({ send: sendMock });
+
+    const results = await service.sendEmails(baseAccount, payload);
+
+    expect(results).toEqual([{ messageId: 'msg-attachments', sesAccountId: 'primary' }]);
+
+    const command = sendMock.mock.calls[0][0] as SendEmailCommand;
+    expect(command.input.Content?.Raw?.Data).toBeDefined();
+    expect(command.input.Content?.Simple).toBeUndefined();
+
+    const raw = Buffer.from(command.input.Content?.Raw?.Data as Uint8Array).toString('utf8');
+    expect(raw).toContain('Content-Disposition: attachment; filename="report.txt"');
+    expect(raw).toContain('Content-Type: text/plain; name="report.txt"');
+    expect(raw).toContain('Content-Type: text/plain; charset=UTF-8');
+    expect(raw).toContain('U2VlIGF0dGFjaG1lbnQ=');
+  });
+
+  it('renders templated attachment metadata and inline disposition', async () => {
+    const service = createService();
+    const payload: SendEmailRequestDto = {
+      messages: [
+        {
+          to: ['recipient@example.com'],
+          variables: {
+            fileName: 'invoice.pdf',
+            mime: 'application/pdf',
+            cid: 'inline-invoice@example.com',
+          },
+          content: {
+            subject: 'Résumé ready',
+            html: '<p>Invoice attached</p>',
+            text: 'Invoice attached',
+          },
+          attachments: [
+            {
+              filename: 'Invoice {{fileName}}',
+              contentType: '{{mime}}',
+              content: Buffer.from('inline payload', 'utf8').toString('base64'),
+              contentDisposition: 'inline',
+              contentId: '{{cid}}',
+            },
+          ],
+        },
+      ],
+    };
+
+    const sendMock = jest.fn().mockResolvedValue({ MessageId: 'msg-inline' });
+    jest
+      .spyOn(service as unknown as { getClient: () => { send: typeof sendMock } }, 'getClient')
+      .mockReturnValue({ send: sendMock });
+
+    await service.sendEmails(baseAccount, payload);
+
+    const command = sendMock.mock.calls[0][0] as SendEmailCommand;
+    const raw = Buffer.from(command.input.Content?.Raw?.Data as Uint8Array).toString('utf8');
+    expect(raw).toContain('Subject: =?UTF-8?B?UsOpc3Vtw6kgcmVhZHk=?=');
+    expect(raw).toContain('Content-Type: application/pdf; name="Invoice invoice.pdf"');
+    expect(raw).toContain('Content-Disposition: inline; filename="Invoice invoice.pdf"');
+    expect(raw).toContain('Content-ID: <inline-invoice@example.com>');
+    expect(raw).toContain(Buffer.from('inline payload', 'utf8').toString('base64'));
+  });
+
+  it('defaults attachment metadata when optional fields are omitted', async () => {
+    const service = createService();
+    const payload: SendEmailRequestDto = {
+      messages: [
+        {
+          to: ['recipient@example.com'],
+          content: {
+            subject: 'Data dump',
+            text: 'See payload',
+          },
+          attachments: [
+            {
+              filename: 'payload.bin',
+              content: Buffer.from('payload-bytes', 'utf8').toString('base64'),
+            },
+          ],
+        },
+      ],
+    };
+
+    const sendMock = jest.fn().mockResolvedValue({ MessageId: 'msg-defaults' });
+    jest
+      .spyOn(service as unknown as { getClient: () => { send: typeof sendMock } }, 'getClient')
+      .mockReturnValue({ send: sendMock });
+
+    await service.sendEmails(baseAccount, payload);
+
+    const command = sendMock.mock.calls[0][0] as SendEmailCommand;
+    const raw = Buffer.from(command.input.Content?.Raw?.Data as Uint8Array).toString('utf8');
+    expect(raw).toContain('Content-Type: application/octet-stream; name="payload.bin"');
+    expect(raw).toContain('Content-Disposition: attachment; filename="payload.bin"');
+  });
+
+  it('rejects attachments with blank filenames', async () => {
+    const service = createService();
+    const payload: SendEmailRequestDto = {
+      messages: [
+        {
+          to: ['recipient@example.com'],
+          content: {
+            subject: 'Invalid',
+            text: 'Invalid',
+          },
+          attachments: [
+            {
+              filename: '   ',
+              content: Buffer.from('data', 'utf8').toString('base64'),
+            },
+          ],
+        },
+      ],
+    };
+
+    await expect(service.sendEmails(baseAccount, payload)).rejects.toThrow(
+      'Attachment at index 0 in message 0 must specify a filename',
+    );
+  });
+
+  it('rejects attachments with whitespace-only Base64 content', async () => {
+    const service = createService();
+    const payload: SendEmailRequestDto = {
+      messages: [
+        {
+          to: ['recipient@example.com'],
+          content: {
+            subject: 'Invalid',
+            text: 'Invalid',
+          },
+          attachments: [
+            {
+              filename: 'report.txt',
+              content: '  \n \t ',
+            },
+          ],
+        },
+      ],
+    };
+
+    await expect(service.sendEmails(baseAccount, payload)).rejects.toThrow(
+      'Attachment report.txt in message 0 must provide Base64 content',
+    );
+  });
+
+  it('rejects attachments with malformed Base64 payloads', async () => {
+    const service = createService();
+    const payload: SendEmailRequestDto = {
+      messages: [
+        {
+          to: ['recipient@example.com'],
+          content: {
+            subject: 'Invalid',
+            text: 'Invalid',
+          },
+          attachments: [
+            {
+              filename: 'report.txt',
+              content: 'not-base64',
+            },
+          ],
+        },
+      ],
+    };
+
+    await expect(service.sendEmails(baseAccount, payload)).rejects.toThrow(
+      'Attachment report.txt in message 0 does not contain valid Base64 content',
+    );
+  });
+
   it('uses account default recipients when a message omits them', async () => {
     const service = createService();
     const payload: SendEmailRequestDto = {

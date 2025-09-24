@@ -2,6 +2,7 @@ import {
   ArrayNotEmpty,
   IsArray,
   IsEmail,
+  IsIn,
   IsNotEmpty,
   IsObject,
   IsOptional,
@@ -26,6 +27,29 @@ export class EmailBodyDto {
   @IsOptional()
   @IsString()
   charset?: string;
+}
+
+export class EmailAttachmentDto {
+  @IsString()
+  @IsNotEmpty()
+  filename!: string;
+
+  @IsOptional()
+  @IsString()
+  contentType?: string;
+
+  @IsString()
+  @IsNotEmpty()
+  content!: string;
+
+  @IsOptional()
+  @IsString()
+  @IsIn(['attachment', 'inline'])
+  contentDisposition?: 'attachment' | 'inline';
+
+  @IsOptional()
+  @IsString()
+  contentId?: string;
 }
 
 export class SendEmailMessageDto {
@@ -71,6 +95,12 @@ export class SendEmailMessageDto {
   @IsOptional()
   @IsObject()
   variables?: Record<string, unknown>;
+
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => EmailAttachmentDto)
+  attachments?: EmailAttachmentDto[];
 }
 
 export class SendEmailRequestDto {

@@ -172,6 +172,10 @@ Rules:
 - **Request production access:** From the same dashboard click _Edit_ and choose _Request production access_, or open the [AWS Support Center](https://console.aws.amazon.com/support/home) → _Create case_ → _Service limit increase_ → _SES_. Fill out the required use-case information (expected send rate, compliance practices, etc.) and submit. AWS typically responds within 24 hours with approval or follow-up questions.
 - **After approval:** You can send to unverified recipients and higher daily sending quotas apply. Update any automation to respect the new limits reported in the dashboard or via `aws sesv2 get-account`.
 
+### Attachment Testing Scenarios
+
+Sample request bodies that exercise attachment behaviour (inline vs download, validation failures, etc.) are available in `docs/attachment-testing.md`.
+
 ## Running the Server
 
 Install dependencies and start the service:
