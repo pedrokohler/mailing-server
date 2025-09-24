@@ -1,18 +1,18 @@
-import { SendEmailRequestDto } from './dto/send-email-request.dto';
+import { SendEmailMessageDto } from './dto/send-email-request.dto';
 import { ServiceAccount } from '../service-accounts/service-account.types';
 
 export interface TemplateContext extends Record<string, unknown> {
-  payload: SendEmailRequestDto;
   account: ServiceAccount;
+  message: SendEmailMessageDto;
 }
 
 export const buildTemplateContext = (
   account: ServiceAccount,
-  payload: SendEmailRequestDto,
+  message: SendEmailMessageDto,
 ): TemplateContext => ({
-  payload,
   account,
-  ...payload.variables,
+  message,
+  ...(message.variables ?? {}),
 });
 
 export const renderTemplate = (template: string | undefined, context: TemplateContext): string | undefined => {

@@ -14,7 +14,16 @@ export class MailController {
   async sendEmail(
     @Body() payload: SendEmailRequestDto,
     @ServiceAccountContext() account: ServiceAccount,
-  ): Promise<{ messageId: string }> {
-    return this.mailService.sendEmail(account, payload);
+  ): Promise<{
+    results: Array<{ index: number; messageId: string; sesAccountId: string }>;
+  }> {
+    const results = await this.mailService.sendEmails(account, payload);
+    return {
+      results: results.map((result, index) => ({
+        index,
+        messageId: result.messageId,
+        sesAccountId: result.sesAccountId,
+      })),
+    };
   }
 }

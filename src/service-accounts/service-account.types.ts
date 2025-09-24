@@ -1,4 +1,6 @@
-export interface ServiceAccountSesConfig {
+export interface ServiceAccountSesAccountConfig {
+  id: string;
+  displayName?: string;
   region: string;
   accessKeyId: string;
   secretAccessKey: string;
@@ -6,35 +8,27 @@ export interface ServiceAccountSesConfig {
   defaultCharset?: string;
 }
 
-export interface ServiceAccountTemplateConfig {
-  subject: string;
-  html?: string;
-  text?: string;
-  charset?: string;
-}
-
-export interface ServiceAccountMailConfig {
-  from: string;
+export interface ServiceAccountMailSettings {
+  /** Default sender address used when a request omits the `from` field. */
+  defaultFrom?: string;
+  /** Optional allow list of sender identities that callers may use. */
+  allowedFroms?: string[];
   replyTo?: string[];
   defaultTo?: string[];
   defaultCc?: string[];
   defaultBcc?: string[];
-  template: ServiceAccountTemplateConfig;
 }
 
 export interface ServiceAccount {
-  /**
-   * Identifier for log messages and client configuration.
-   */
   id: string;
-  /**
-   * API key shared with the downstream service. Used for authentication.
-   */
-  apiKey: string;
-  /**
-   * Descriptive name to help with debugging.
-   */
   displayName?: string;
-  ses: ServiceAccountSesConfig;
-  mail: ServiceAccountMailConfig;
+  defaultSesAccountId: string;
+  sesAccounts: ServiceAccountSesAccountConfig[];
+  mail: ServiceAccountMailSettings;
+}
+
+export interface ServiceAccountPayload {
+  defaultSesAccountId: string;
+  sesAccounts: ServiceAccountSesAccountConfig[];
+  mail: ServiceAccountMailSettings;
 }

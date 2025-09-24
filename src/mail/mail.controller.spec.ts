@@ -17,7 +17,7 @@ describe('MailController', () => {
         {
           provide: MailService,
           useValue: {
-            sendEmail: jest.fn(),
+            sendEmails: jest.fn(),
           },
         },
         {
@@ -37,33 +37,48 @@ describe('MailController', () => {
 
   it('should delegate to the mail service and return its response', async () => {
     const payload: SendEmailRequestDto = {
-      to: ['user@example.com'],
-      variables: { userName: 'Tester' },
+      messages: [
+        {
+          to: ['user@example.com'],
+          content: {
+            subject: 'Subject',
+            text: 'Hello Tester',
+          },
+          variables: { userName: 'Tester' },
+        },
+      ],
     };
     const account: ServiceAccount = {
       id: 'sample-account',
-      apiKey: 'secret',
       displayName: 'Sample',
-      ses: {
-        region: 'us-east-1',
-        accessKeyId: 'AKIAxxx',
-        secretAccessKey: 'secret',
-      },
-      mail: {
-        from: 'noreply@example.com',
-        template: {
-          subject: 'Subject',
-          html: '<p>Hello</p>',
+      defaultSesAccountId: 'primary',
+      sesAccounts: [
+        {
+          id: 'primary',
+          region: 'us-east-1',
+          accessKeyId: 'AKIAxxx',
+          secretAccessKey: 'secret',
         },
+      ],
+      mail: {
+        defaultFrom: 'noreply@example.com',
       },
     };
 
-    const expected = { messageId: 'abc-123' };
-    jest.spyOn(mailService, 'sendEmail').mockResolvedValue(expected);
+    const expected = [{ messageId: 'abc-123', sesAccountId: 'primary' }];
+    jest.spyOn(mailService, 'sendEmails').mockResolvedValue(expected);
 
     const response = await controller.sendEmail(payload, account);
 
-    expect(mailService.sendEmail).toHaveBeenCalledWith(account, payload);
-    expect(response).toEqual(expected);
+    expect(mailService.sendEmails).toHaveBeenCalledWith(account, payload);
+    expect(response).toEqual({
+      results: [
+        {
+          index: 0,
+          messageId: 'abc-123',
+          sesAccountId: 'primary',
+        },
+      ],
+    });
   });
 });

@@ -16,7 +16,7 @@ export interface AuthenticatedRequest extends Request {
 export class ApiKeyGuard implements CanActivate {
   constructor(private readonly serviceAccounts: ServiceAccountsService) {}
 
-  canActivate(context: ExecutionContext): boolean {
+  async canActivate(context: ExecutionContext): Promise<boolean> {
     const request = context.switchToHttp().getRequest<AuthenticatedRequest>();
     const apiKeyHeader = request.header('x-api-key');
 
@@ -24,7 +24,7 @@ export class ApiKeyGuard implements CanActivate {
       throw new UnauthorizedException('Missing x-api-key header');
     }
 
-    const account = this.serviceAccounts.findByApiKey(apiKeyHeader);
+    const account = await this.serviceAccounts.findByApiKey(apiKeyHeader);
     if (!account) {
       throw new UnauthorizedException('Invalid API key');
     }

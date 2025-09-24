@@ -1,119 +1,255 @@
-import { Injectable, Logger } from '@nestjs/common';
-import { readFileSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
-import { ServiceAccount } from './service-account.types';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  InternalServerErrorException,
+  Logger,
+} from '@nestjs/common';
+import { InjectModel } from '@nestjs/mongoose';
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
+import { Model } from 'mongoose';
+import {
+  ServiceAccount,
+  ServiceAccountMailSettings,
+  ServiceAccountPayload,
+  ServiceAccountSesAccountConfig,
+} from './service-account.types';
+import { ServiceAccountDocument, ServiceAccountEntity } from './service-account.schema';
+
+export interface CreateServiceAccountInput {
+  accountId: string;
+  displayName?: string;
+  apiKey: string;
+  defaultSesAccountId: string;
+  sesAccounts: ServiceAccountSesAccountConfig[];
+  mail: ServiceAccountMailSettings;
+}
 
 @Injectable()
 export class ServiceAccountsService {
   private readonly logger = new Logger(ServiceAccountsService.name);
-  private readonly accountsByApiKey: Map<string, ServiceAccount> = new Map();
-  private readonly accountsById: Map<string, ServiceAccount> = new Map();
+  private readonly encryptionKey: Buffer;
 
-  constructor() {
-    const accounts = this.loadAccountsFromEnvironment();
-    for (const account of accounts) {
-      if (this.accountsById.has(account.id)) {
-        throw new Error(`Duplicate service account id detected: ${account.id}`);
-      }
-      if (this.accountsByApiKey.has(account.apiKey)) {
-        throw new Error(`Duplicate service account apiKey detected for account ${account.id}`);
-      }
-      this.accountsById.set(account.id, account);
-      this.accountsByApiKey.set(account.apiKey, account);
+  constructor(
+    @InjectModel(ServiceAccountEntity.name)
+    private readonly serviceAccountModel: Model<ServiceAccountDocument>,
+  ) {
+    this.encryptionKey = this.resolveEncryptionKey();
+  }
+
+  async findByApiKey(apiKey: string): Promise<ServiceAccount | undefined> {
+    const hash = this.hashApiKey(apiKey);
+    const document = await this.serviceAccountModel.findOne({ apiKeyHash: hash }).lean().exec();
+    if (!document) {
+      return undefined;
     }
-    this.logger.log(`Loaded ${accounts.length} service account(s)`);
+
+    const payload = this.decryptPayload(document.encryptedPayload);
+
+    return {
+      id: document.accountId,
+      displayName: document.displayName ?? undefined,
+      ...payload,
+    };
   }
 
-  findByApiKey(apiKey: string): ServiceAccount | undefined {
-    return this.accountsByApiKey.get(apiKey);
-  }
+  async createAccount(input: CreateServiceAccountInput): Promise<ServiceAccount> {
+    this.validateCreationInput(input);
 
-  private loadAccountsFromEnvironment(): ServiceAccount[] {
-    const data = this.readConfigurationSource();
-    let parsed: unknown;
+    const payload: ServiceAccountPayload = {
+      defaultSesAccountId: input.defaultSesAccountId,
+      sesAccounts: input.sesAccounts.map((account) => ({ ...account })),
+      mail: this.normaliseMailSettings(input.mail),
+    };
+
+    const encryptedPayload = this.encryptPayload(payload);
+    const apiKeyHash = this.hashApiKey(input.apiKey);
+
     try {
-      parsed = JSON.parse(data);
+      const document = await this.serviceAccountModel.create({
+        accountId: input.accountId,
+        displayName: input.displayName,
+        apiKeyHash,
+        encryptedPayload,
+      });
+
+      this.logger.log(`Created service account ${input.accountId}`);
+
+      return {
+        id: document.accountId,
+        displayName: document.displayName ?? undefined,
+        ...payload,
+      };
+    } catch (error: unknown) {
+      if (this.isDuplicateError(error)) {
+        throw new ConflictException('A service account with the same id or API key already exists');
+      }
+      throw error;
+    }
+  }
+
+  private encryptPayload(payload: ServiceAccountPayload): string {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', this.encryptionKey, iv);
+    const json = JSON.stringify(payload);
+    const ciphertext = Buffer.concat([cipher.update(json, 'utf8'), cipher.final()]);
+    const authTag = cipher.getAuthTag();
+
+    return Buffer.concat([iv, authTag, ciphertext]).toString('base64');
+  }
+
+  private decryptPayload(serialized: string): ServiceAccountPayload {
+    try {
+      const buffer = Buffer.from(serialized, 'base64');
+      if (buffer.length < 28) {
+        throw new Error('Ciphertext too short');
+      }
+
+      const iv = buffer.subarray(0, 12);
+      const authTag = buffer.subarray(12, 28);
+      const encrypted = buffer.subarray(28);
+
+      const decipher = createDecipheriv('aes-256-gcm', this.encryptionKey, iv);
+      decipher.setAuthTag(authTag);
+      const decrypted = Buffer.concat([decipher.update(encrypted), decipher.final()]);
+      const parsed = JSON.parse(decrypted.toString('utf8')) as ServiceAccountPayload;
+      this.validateStoredPayload(parsed);
+      return parsed;
     } catch (error) {
-      throw new Error('SERVICE_ACCOUNTS configuration is not valid JSON');
+      this.logger.error('Failed to decrypt service account payload', error as Error);
+      throw new InternalServerErrorException('Failed to load service account configuration');
     }
-
-    if (!Array.isArray(parsed)) {
-      throw new Error('SERVICE_ACCOUNTS must be a JSON array of service account definitions');
-    }
-
-    for (const account of parsed) {
-      this.validateAccount(account);
-    }
-
-    return parsed as ServiceAccount[];
   }
 
-  private readConfigurationSource(): string {
-    if (process.env.SERVICE_ACCOUNTS) {
-      return process.env.SERVICE_ACCOUNTS;
+  private validateStoredPayload(payload: ServiceAccountPayload): void {
+    if (!payload || typeof payload !== 'object') {
+      throw new Error('Payload is not an object');
     }
 
-    const filePath = process.env.SERVICE_ACCOUNTS_FILE;
-    if (!filePath) {
-      throw new Error(
-        'Missing configuration. Provide SERVICE_ACCOUNTS or SERVICE_ACCOUNTS_FILE environment variable.',
-      );
+    if (!payload.defaultSesAccountId || typeof payload.defaultSesAccountId !== 'string') {
+      throw new Error('Missing default SES account id');
     }
 
-    const resolved = isAbsolute(filePath) ? filePath : join(process.cwd(), filePath);
+    if (!Array.isArray(payload.sesAccounts) || !payload.sesAccounts.length) {
+      throw new Error('At least one SES account must be stored');
+    }
 
-    return readFileSync(resolved, 'utf8');
+    const ids = new Set<string>();
+    for (const account of payload.sesAccounts) {
+      if (!account.id) {
+        throw new Error('Stored SES account is missing id');
+      }
+      ids.add(account.id);
+    }
+
+    if (!ids.has(payload.defaultSesAccountId)) {
+      throw new Error('Stored payload default SES account id is not part of the SES accounts list');
+    }
   }
 
-  private validateAccount(account: unknown): void {
-    if (!account || typeof account !== 'object') {
-      throw new Error('Each service account entry must be an object');
+  private validateCreationInput(input: CreateServiceAccountInput): void {
+    if (!input.accountId) {
+      throw new BadRequestException('accountId is required');
     }
 
-    const requiredStrings: Array<[keyof ServiceAccount, string]> = [
-      ['id', 'Service account id is required'],
-      ['apiKey', 'Service account apiKey is required'],
-    ];
+    if (!input.apiKey) {
+      throw new BadRequestException('apiKey is required');
+    }
 
-    for (const [key, message] of requiredStrings) {
-      if (typeof (account as ServiceAccount)[key] !== 'string') {
-        throw new Error(message);
+    if (!input.defaultSesAccountId) {
+      throw new BadRequestException('defaultSesAccountId is required');
+    }
+
+    if (!Array.isArray(input.sesAccounts) || input.sesAccounts.length === 0) {
+      throw new BadRequestException('At least one SES account must be provided');
+    }
+
+    const ids = new Set<string>();
+    for (const account of input.sesAccounts) {
+      if (!account.id) {
+        throw new BadRequestException('Each SES account must define an id');
+      }
+      if (ids.has(account.id)) {
+        throw new BadRequestException(`Duplicate SES account id detected: ${account.id}`);
+      }
+      ids.add(account.id);
+
+      const requiredStrings: Array<[keyof ServiceAccountSesAccountConfig, string]> = [
+        ['region', 'SES account region is required'],
+        ['accessKeyId', 'SES account accessKeyId is required'],
+        ['secretAccessKey', 'SES account secretAccessKey is required'],
+      ];
+
+      for (const [key, message] of requiredStrings) {
+        if (typeof account[key] !== 'string' || account[key].trim().length === 0) {
+          throw new BadRequestException(message);
+        }
       }
     }
 
-    const ses = (account as ServiceAccount).ses;
-    if (!ses || typeof ses !== 'object') {
-      throw new Error(`Service account ${(<ServiceAccount>account).id} is missing the ses configuration`);
+    if (!ids.has(input.defaultSesAccountId)) {
+      throw new BadRequestException('defaultSesAccountId must reference one of the provided SES accounts');
+    }
+  }
+
+  private normaliseMailSettings(mail: ServiceAccountMailSettings): ServiceAccountMailSettings {
+    if (!mail) {
+      return {};
     }
 
-    if (!ses.region || !ses.accessKeyId || !ses.secretAccessKey) {
-      throw new Error(
-        `Service account ${(<ServiceAccount>account).id} must define ses.region, ses.accessKeyId and ses.secretAccessKey`,
-      );
+    const clean = (list?: string[]): string[] | undefined => {
+      if (!Array.isArray(list)) {
+        return undefined;
+      }
+      const unique = Array.from(new Set(list.map((item) => item.trim()).filter(Boolean)));
+      return unique.length ? unique : undefined;
+    };
+
+    return {
+      defaultFrom: mail.defaultFrom?.trim() || undefined,
+      allowedFroms: clean(mail.allowedFroms),
+      replyTo: clean(mail.replyTo),
+      defaultTo: clean(mail.defaultTo),
+      defaultCc: clean(mail.defaultCc),
+      defaultBcc: clean(mail.defaultBcc),
+    };
+  }
+
+  private hashApiKey(apiKey: string): string {
+    return createHash('sha256').update(apiKey).digest('hex');
+  }
+
+  private resolveEncryptionKey(): Buffer {
+    const raw = process.env.SERVICE_ACCOUNT_ENCRYPTION_KEY;
+    if (!raw) {
+      throw new Error('Missing SERVICE_ACCOUNT_ENCRYPTION_KEY environment variable');
     }
 
-    const mail = (account as ServiceAccount).mail;
-    if (!mail || typeof mail !== 'object') {
-      throw new Error(`Service account ${(<ServiceAccount>account).id} is missing the mail configuration`);
+    const candidates: Buffer[] = [];
+    try {
+      candidates.push(Buffer.from(raw, 'base64'));
+    } catch (error) {
+      this.logger.warn('Failed to parse encryption key as base64', error as Error);
     }
 
-    if (typeof mail.from !== 'string' || mail.from.length === 0) {
-      throw new Error(`Service account ${(<ServiceAccount>account).id} must define mail.from`);
+    if (/^[0-9a-fA-F]+$/.test(raw) && raw.length === 64) {
+      candidates.push(Buffer.from(raw, 'hex'));
     }
 
-    if (!mail.template || typeof mail.template !== 'object') {
-      throw new Error(`Service account ${(<ServiceAccount>account).id} must define mail.template`);
+    if (raw.length === 32) {
+      candidates.push(Buffer.from(raw, 'utf8'));
     }
 
-    const template = mail.template;
-    if (typeof template.subject !== 'string' || template.subject.length === 0) {
-      throw new Error(`Service account ${(<ServiceAccount>account).id} must define mail.template.subject`);
+    for (const candidate of candidates) {
+      if (candidate.length === 32) {
+        return candidate;
+      }
     }
 
-    if (!template.html && !template.text) {
-      throw new Error(
-        `Service account ${(<ServiceAccount>account).id} must define at least one of mail.template.html or mail.template.text`,
-      );
-    }
+    throw new Error('SERVICE_ACCOUNT_ENCRYPTION_KEY must decode to exactly 32 bytes (256 bits)');
+  }
+
+  private isDuplicateError(error: unknown): boolean {
+    return Boolean((error as { code?: number })?.code === 11000);
   }
 }
