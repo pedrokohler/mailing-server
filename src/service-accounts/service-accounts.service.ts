@@ -5,16 +5,15 @@ import {
   InternalServerErrorException,
   Logger,
 } from '@nestjs/common';
-import { InjectModel } from '@nestjs/mongoose';
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
-import { Model } from 'mongoose';
+import { ServiceAccountsRepository } from './service-accounts.repository';
 import {
   ServiceAccount,
   ServiceAccountMailSettings,
   ServiceAccountPayload,
   ServiceAccountSesAccountConfig,
 } from './service-account.types';
-import { ServiceAccountDocument, ServiceAccountEntity } from './service-account.schema';
+import { CloudflareKvError } from '../cloudflare/cloudflare-kv.client';
 
 export interface CreateServiceAccountInput {
   accountId: string;
@@ -30,25 +29,28 @@ export class ServiceAccountsService {
   private readonly logger = new Logger(ServiceAccountsService.name);
   private readonly encryptionKey: Buffer;
 
-  constructor(
-    @InjectModel(ServiceAccountEntity.name)
-    private readonly serviceAccountModel: Model<ServiceAccountDocument>,
-  ) {
+  constructor(private readonly repository: ServiceAccountsRepository) {
     this.encryptionKey = this.resolveEncryptionKey();
   }
 
   async findByApiKey(apiKey: string): Promise<ServiceAccount | undefined> {
     const hash = this.hashApiKey(apiKey);
-    const document = await this.serviceAccountModel.findOne({ apiKeyHash: hash }).lean().exec();
-    if (!document) {
+    const accountId = await this.repository.findAccountIdByApiKeyHash(hash);
+    if (!accountId) {
       return undefined;
     }
 
-    const payload = this.decryptPayload(document.encryptedPayload);
+    const record = await this.repository.findByAccountId(accountId);
+    if (!record) {
+      this.logger.error(`Service account index for hash ${hash} does not resolve to an entity`);
+      return undefined;
+    }
+
+    const payload = this.decryptPayload(record.encryptedPayload);
 
     return {
-      id: document.accountId,
-      displayName: document.displayName ?? undefined,
+      id: record.accountId,
+      displayName: record.displayName ?? undefined,
       ...payload,
     };
   }
@@ -65,27 +67,37 @@ export class ServiceAccountsService {
     const encryptedPayload = this.encryptPayload(payload);
     const apiKeyHash = this.hashApiKey(input.apiKey);
 
+    const existingAccount = await this.repository.findByAccountId(input.accountId);
+    if (existingAccount) {
+      throw new ConflictException('A service account with the same id already exists');
+    }
+
+    const existingWithApiKey = await this.repository.findAccountIdByApiKeyHash(apiKeyHash);
+    if (existingWithApiKey) {
+      throw new ConflictException('A service account with the same API key already exists');
+    }
+
     try {
-      const document = await this.serviceAccountModel.create({
+      await this.repository.create({
         accountId: input.accountId,
         displayName: input.displayName,
         apiKeyHash,
         encryptedPayload,
       });
-
-      this.logger.log(`Created service account ${input.accountId}`);
-
-      return {
-        id: document.accountId,
-        displayName: document.displayName ?? undefined,
-        ...payload,
-      };
     } catch (error: unknown) {
-      if (this.isDuplicateError(error)) {
-        throw new ConflictException('A service account with the same id or API key already exists');
+      if (error instanceof CloudflareKvError) {
+        throw new InternalServerErrorException('Failed to persist service account to Cloudflare KV');
       }
       throw error;
     }
+
+    this.logger.log(`Created service account ${input.accountId}`);
+
+    return {
+      id: input.accountId,
+      displayName: input.displayName ?? undefined,
+      ...payload,
+    };
   }
 
   private encryptPayload(payload: ServiceAccountPayload): string {
@@ -247,9 +259,5 @@ export class ServiceAccountsService {
     }
 
     throw new Error('SERVICE_ACCOUNT_ENCRYPTION_KEY must decode to exactly 32 bytes (256 bits)');
-  }
-
-  private isDuplicateError(error: unknown): boolean {
-    return Boolean((error as { code?: number })?.code === 11000);
   }
 }
