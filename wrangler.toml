@@ -1,0 +1,17 @@
+name = "mailing-server-worker"
+main = "dist-worker/worker.js"
+account_id = "dfb0d2579e48db4ce0b92dbab3eb8d4a"
+compatibility_date = "2025-09-01"
+compatibility_flags = [
+  "nodejs_compat",
+  "enable_nodejs_http_modules",
+  "enable_nodejs_http_server_modules"
+]
+workers_dev = true
+
+[build]
+command = "npm run build:worker"
+
+[[kv_namespaces]]
+binding = "SERVICE_ACCOUNTS"
+id = "db93520168ba4fd3879b51a0e18adff1"

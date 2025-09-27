@@ -1,7 +1,9 @@
 # compiled output
 /dist
+/dist-worker
 /node_modules
 /build
+.wrangler
 
 # Logs
 logs

@@ -1,46 +1,44 @@
-import { BadRequestException, ConflictException } from '@nestjs/common';
+import { BadRequestException, ConflictException, InternalServerErrorException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
-import { Model } from 'mongoose';
 import { ServiceAccountsService } from './service-accounts.service';
-import { ServiceAccountDocument } from './service-account.schema';
 import { ServiceAccount } from './service-account.types';
+import { ServiceAccountsRepository } from './service-accounts.repository';
+import { CloudflareKvError } from '../cloudflare/cloudflare-kv.client';
+import type { CloudflareKvClient } from '../cloudflare/cloudflare-kv.client';
+
+class InMemoryKvClient {
+  private readonly store = new Map<string, string>();
+
+  async getValue(key: string): Promise<string | undefined> {
+    return this.store.get(key);
+  }
+
+  async putValue(key: string, value: string): Promise<void> {
+    this.store.set(key, value);
+  }
+
+  async deleteValue(key: string): Promise<void> {
+    this.store.delete(key);
+  }
+
+  peek(key: string): string | undefined {
+    return this.store.get(key);
+  }
+}
 
 describe('ServiceAccountsService', () => {
   const originalKey = process.env.SERVICE_ACCOUNT_ENCRYPTION_KEY;
   const encryptionKey = Buffer.alloc(32, 7).toString('base64');
 
-  const savedDocuments: Array<Partial<ServiceAccountDocument>> = [];
-  const createMock = jest
-    .fn<Promise<Partial<ServiceAccountDocument>>, [unknown]>()
-    .mockImplementation(async (doc: unknown) => {
-      const record = doc as Partial<ServiceAccountDocument>;
-      savedDocuments.push(record);
-      return record;
-    });
-
-  const findOneMock = jest
-    .fn()
-    .mockImplementation((criteria: { apiKeyHash: string }) => ({
-      lean: () => ({
-        exec: async () =>
-          savedDocuments.find(
-            (doc) => doc.apiKeyHash === criteria.apiKeyHash,
-          ) ?? null,
-      }),
-    }));
-
-  const modelStub = {
-    create: createMock,
-    findOne: findOneMock,
-  } as unknown as Model<ServiceAccountDocument>;
-
-  const createService = () => new ServiceAccountsService(modelStub);
+  const createService = () => {
+    const kv = new InMemoryKvClient();
+    const repository = new ServiceAccountsRepository(kv as unknown as CloudflareKvClient);
+    const service = new ServiceAccountsService(repository);
+    return { service, kv, repository };
+  };
 
   beforeEach(() => {
     process.env.SERVICE_ACCOUNT_ENCRYPTION_KEY = encryptionKey;
-    savedDocuments.length = 0;
-    createMock.mockClear();
-    findOneMock.mockClear();
   });
 
   afterAll(() => {
@@ -52,7 +50,7 @@ describe('ServiceAccountsService', () => {
   });
 
   it('creates and retrieves encrypted service accounts', async () => {
-    const service = createService();
+    const { service, kv } = createService();
 
     const account = await service.createAccount({
       accountId: 'billing-service',
@@ -77,24 +75,20 @@ describe('ServiceAccountsService', () => {
     expect(account.id).toBe('billing-service');
     expect(account.defaultSesAccountId).toBe('primary');
     expect(account.mail.defaultFrom).toBe('billing@example.com');
-    expect(createMock).toHaveBeenCalledTimes(1);
 
-    const saved = savedDocuments[0];
-    expect(saved).toBeDefined();
-    expect(saved.apiKeyHash).toBe(
-      createHash('sha256').update('super-secret').digest('hex'),
-    );
-    expect(typeof saved.encryptedPayload).toBe('string');
+    const stored = kv.peek('service-account:billing-service');
+    expect(stored).toBeDefined();
+    const parsed = JSON.parse(stored ?? '{}');
+    expect(parsed.apiKeyHash).toBe(createHash('sha256').update('super-secret').digest('hex'));
+    expect(typeof parsed.encryptedPayload).toBe('string');
 
     const reloaded = await service.findByApiKey('super-secret');
     expect(reloaded).toBeDefined();
-    expect((reloaded as ServiceAccount).sesAccounts[0].accessKeyId).toBe(
-      'AKIA123',
-    );
+    expect((reloaded as ServiceAccount).sesAccounts[0].accessKeyId).toBe('AKIA123');
   });
 
   it('rejects duplicate SES account identifiers', async () => {
-    const service = createService();
+    const { service } = createService();
 
     await expect(
       service.createAccount({
@@ -120,18 +114,28 @@ describe('ServiceAccountsService', () => {
     ).rejects.toThrow(BadRequestException);
   });
 
-  it('translates duplicate key errors into ConflictException', async () => {
-    const duplicateModel = {
-      create: jest.fn().mockRejectedValue({ code: 11000 }),
-      findOne: findOneMock,
-    } as unknown as Model<ServiceAccountDocument>;
+  it('prevents creating a service account with an existing id', async () => {
+    const { service } = createService();
 
-    const service = new ServiceAccountsService(duplicateModel);
+    await service.createAccount({
+      accountId: 'duplicate-id',
+      apiKey: 'first-key',
+      defaultSesAccountId: 'primary',
+      sesAccounts: [
+        {
+          id: 'primary',
+          region: 'us-east-1',
+          accessKeyId: 'AKIA1',
+          secretAccessKey: 'secret',
+        },
+      ],
+      mail: {},
+    });
 
     await expect(
       service.createAccount({
-        accountId: 'conflict',
-        apiKey: 'key',
+        accountId: 'duplicate-id',
+        apiKey: 'second-key',
         defaultSesAccountId: 'primary',
         sesAccounts: [
           {
@@ -144,5 +148,74 @@ describe('ServiceAccountsService', () => {
         mail: {},
       }),
     ).rejects.toThrow(ConflictException);
+  });
+
+  it('prevents creating a service account with an existing api key hash', async () => {
+    const { service } = createService();
+
+    await service.createAccount({
+      accountId: 'first-account',
+      apiKey: 'shared-key',
+      defaultSesAccountId: 'primary',
+      sesAccounts: [
+        {
+          id: 'primary',
+          region: 'us-east-1',
+          accessKeyId: 'AKIA1',
+          secretAccessKey: 'secret',
+        },
+      ],
+      mail: {},
+    });
+
+    await expect(
+      service.createAccount({
+        accountId: 'second-account',
+        apiKey: 'shared-key',
+        defaultSesAccountId: 'primary',
+        sesAccounts: [
+          {
+            id: 'primary',
+            region: 'us-east-1',
+            accessKeyId: 'AKIA2',
+            secretAccessKey: 'secret-2',
+          },
+        ],
+        mail: {},
+      }),
+    ).rejects.toThrow(ConflictException);
+  });
+
+  it('wraps Cloudflare KV failures in an internal server error', async () => {
+    const failingRepository = new ServiceAccountsRepository({
+      async getValue() {
+        return undefined;
+      },
+      async putValue() {
+        throw new CloudflareKvError('boom');
+      },
+      async deleteValue() {
+        return undefined;
+      },
+    } as unknown as CloudflareKvClient);
+
+    const service = new ServiceAccountsService(failingRepository);
+
+    await expect(
+      service.createAccount({
+        accountId: 'kv-failure',
+        apiKey: 'key',
+        defaultSesAccountId: 'primary',
+        sesAccounts: [
+          {
+            id: 'primary',
+            region: 'us-east-1',
+            accessKeyId: 'AKIA1',
+            secretAccessKey: 'secret',
+          },
+        ],
+        mail: {},
+      }),
+    ).rejects.toThrow(InternalServerErrorException);
   });
 });

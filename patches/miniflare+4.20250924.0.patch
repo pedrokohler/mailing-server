@@ -1,0 +1,10 @@
+diff --git a/node_modules/miniflare/node_modules/youch/src/Youch.js b/node_modules/miniflare/node_modules/youch/src/Youch.js
+index 9cda4d6..62b00b5 100644
+--- a/node_modules/miniflare/node_modules/youch/src/Youch.js
++++ b/node_modules/miniflare/node_modules/youch/src/Youch.js
+@@ -364,3 +364,5 @@ class Youch {
+ }
+ 
+ module.exports = Youch
++module.exports.Youch = Youch
++module.exports.default = Youch

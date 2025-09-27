@@ -1,0 +1,1 @@
+export const CLOUDFLARE_KV_CONFIG = Symbol('CLOUDFLARE_KV_CONFIG');
