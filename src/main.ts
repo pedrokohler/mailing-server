@@ -1,5 +1,8 @@
 import { ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
+
+import { json } from 'express';
+
 import { AppModule } from './app.module';
 
 const configureApp = (app: Awaited<ReturnType<typeof NestFactory.create>>) => {
@@ -11,6 +14,7 @@ const configureApp = (app: Awaited<ReturnType<typeof NestFactory.create>>) => {
       transform: true,
     }),
   );
+  app.use(json({ limit: '1mb' }));
 };
 
 export interface BootstrapOptions {
